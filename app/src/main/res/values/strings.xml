@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">DM Unsend Helper</string>
+    <string name="service_description">Taps through Instagram on your behalf to unsend your own messages in the chat you have open, only while you press Start. It can only see the Instagram app.</string>
+</resources>
