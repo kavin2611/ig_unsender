@@ -29,6 +29,7 @@ private const val MAX_PASSES = 2                    // second pass only retries 
 private const val MAX_ATTEMPTS_PER_ROW = 2
 private const val STOP_AFTER_FAILURES_IN_A_ROW = 3  // circuit breaker: Unsend may have stopped working
 private const val UNCHANGED_LIMIT = 3               // identical screens in a row = end of list
+private const val MENU_WAIT_MS = 4500L          // how long to wait for the Unsend item after a long-press
 
 // ---- Instagram Android ids/labels, taken from the uiautomator dumps (they can change with app updates) ----
 private const val IG = "com.instagram.android"
@@ -41,7 +42,7 @@ class UnsendService : AccessibilityService() {
     private enum class Result { CONFIRMED, UNVERIFIED, FAILED, LEFT_CHAT, ABORTED }
 
     /** One message row. [b] is the bounding box of the row's content (not the full-width row). */
-    private class Row(val label: String, val b: Rect, val outgoing: Boolean, val fp: String)
+    private class Row(val label: String, val b: Rect, val outgoing: Boolean, val fp: String, val plain: Boolean)
 
     private class Screen(val rows: List<Row>, val list: Rect) {
         val sig: String = rows.joinToString("|") { it.label + "@" + it.b.top }
@@ -51,6 +52,7 @@ class UnsendService : AccessibilityService() {
     private val ui = Handler(Looper.getMainLooper())
     @Volatile private var running = false
     @Volatile private var userStopped = false
+    @Volatile private var lastReason = ""
     private var bar: LinearLayout? = null
     private var statusView: TextView? = null
 
@@ -104,6 +106,7 @@ class UnsendService : AccessibilityService() {
         }
         button("Start") { startJob() }
         button("Stop") { stopJob() }
+        button("Dump") { Thread { saveDump("manual dump"); say("Dump saved to failures.txt") }.start() }
         button("\u2715") { disableSelf() }   // turns the service off completely
 
         val lp = WindowManager.LayoutParams(
@@ -157,6 +160,7 @@ class UnsendService : AccessibilityService() {
         var streak = 0
         val attempts = HashMap<String, Int>()
         val skip = HashSet<String>()
+        val log = ArrayList<String>()
         var reason = "Reached the oldest message that would load."
 
         say("Going to the newest messages\u2026")
@@ -173,9 +177,12 @@ class UnsendService : AccessibilityService() {
                     reason = "I can't see an open Instagram chat. Open the chat and press Start again."
                     break@passes
                 }
-                val target = screen.rows.lastOrNull {
+                val candidates = screen.rows.filter {
                     it.outgoing && it.fp !in skip && (attempts[it.fp] ?: 0) < MAX_ATTEMPTS_PER_ROW
                 }
+                // Plain text first: photos/videos/reels may behave differently, and their
+                // failures shouldn't block the texts or trip the safety stop.
+                val target = candidates.lastOrNull { it.plain } ?: candidates.lastOrNull()
                 if (target != null) {
                     if (confirmed >= SESSION_CAP) {
                         reason = "Session cap ($SESSION_CAP) reached. Take a break before another run."
@@ -186,18 +193,18 @@ class UnsendService : AccessibilityService() {
                         break@passes
                     }
                     say("Pass $pass \u00b7 unsent $confirmed \u00b7 working\u2026")
-                    when (unsendRow(screen, target)) {
+                    val kind = if (target.plain) "text" else "media"
+                    val result = unsendRow(screen, target)
+                    log.add("${short(target.label)} [$kind] -> $result" +
+                        if (result != Result.CONFIRMED && lastReason.isNotEmpty()) " ($lastReason)" else "")
+                    when (result) {
                         Result.CONFIRMED -> {
                             confirmed++; doneToday++; streak = 0
                             prefs.edit().putString("day", today).putInt("count", doneToday).apply()
                         }
-                        Result.UNVERIFIED -> {
-                            unverified++; streak++
-                            attempts[target.fp] = (attempts[target.fp] ?: 0) + 1
-                            skip.add(target.fp)
-                        }
-                        Result.FAILED -> {
-                            failed++; streak++
+                        Result.UNVERIFIED, Result.FAILED -> {
+                            if (result == Result.UNVERIFIED) unverified++ else failed++
+                            if (target.plain) streak++
                             attempts[target.fp] = (attempts[target.fp] ?: 0) + 1
                             skip.add(target.fp)
                         }
@@ -208,7 +215,7 @@ class UnsendService : AccessibilityService() {
                         Result.ABORTED -> break@passes
                     }
                     if (streak >= STOP_AFTER_FAILURES_IN_A_ROW) {
-                        reason = "Stopped: $streak attempts in a row didn't work. Check by hand that Unsend still works before trying again."
+                        reason = "Stopped: $streak text messages in a row didn't unsend. Check by hand that Unsend still works before trying again."
                         break@passes
                     }
                     sleepMs(PAUSE_BETWEEN_MS)
@@ -240,18 +247,27 @@ class UnsendService : AccessibilityService() {
             append("Failed (menu or tap didn't work): $failed\n")
             append("Unverified (tapped, but couldn't confirm it vanished): $unverified\n")
             append("Your messages still fully visible on the last screen: ${remaining ?: "unknown"}\n\n")
-            append("Older history that never loaded can't be checked by this tool.")
+            append("Older history that never loaded can't be checked by this tool.\n\n")
+            append("Attempts (oldest first):\n")
+            append(log.takeLast(40).joinToString("\n"))
         }
         prefs.edit().putString("last_report", report).apply()
         say("Done \u00b7 $confirmed unsent \u00b7 $failed failed \u00b7 $unverified unverified. $reason")
     }
 
+    private fun short(s: String) = if (s.length > 28) s.take(28) + "\u2026" else s
+
     private fun unsendRow(screen: Screen, row: Row): Result {
+        lastReason = ""
+        val kind = if (row.plain) "text" else "media"
         val before = screen.count(row.label)
-        if (!press(row.b.centerX(), row.b.centerY(), 700)) return Result.FAILED
+        if (!press(row.b.centerX(), row.b.centerY(), 700)) {
+            lastReason = "long-press was not accepted"
+            return Result.FAILED
+        }
 
         var item: AccessibilityNodeInfo? = null
-        val deadline = System.currentTimeMillis() + 3000
+        val deadline = System.currentTimeMillis() + MENU_WAIT_MS
         while (item == null && running && System.currentTimeMillis() < deadline) {
             sleepMs(250)
             item = findUnsend()
@@ -261,17 +277,63 @@ class UnsendService : AccessibilityService() {
             return Result.ABORTED
         }
         if (item == null) {
+            lastReason = "no Unsend item appeared after the long-press"
+            saveDump("$kind row '${short(row.label)}': $lastReason")   // captured while the menu state is still on screen
             dismissOverlay()
             return if (readScreen() == null) Result.LEFT_CHAT else Result.FAILED
         }
         if (!tap(item)) {
+            lastReason = "tapping Unsend didn't register"
+            saveDump("$kind row '${short(row.label)}': $lastReason")
             dismissOverlay()
             return Result.FAILED
         }
         sleepMs(1500)
-        val after = readScreen() ?: return Result.UNVERIFIED
+        val after = readScreen()
+        if (after == null) {
+            lastReason = "couldn't re-read the chat after tapping Unsend"
+            return Result.UNVERIFIED
+        }
         // Verified = one fewer outgoing row with this same label is on screen.
-        return if (after.count(row.label) < before) Result.CONFIRMED else Result.UNVERIFIED
+        if (after.count(row.label) < before) return Result.CONFIRMED
+        lastReason = "row still on screen after tapping Unsend"
+        saveDump("$kind row '${short(row.label)}': $lastReason")
+        return Result.UNVERIFIED
+    }
+
+    /** Writes every Instagram window's accessibility tree to failures.txt in the app's files folder. */
+    private fun saveDump(why: String) {
+        try {
+            val sb = StringBuilder()
+            sb.append("=== ").append(SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
+                .append("  ").append(why).append('\n')
+            allRoots().forEachIndexed { i, r ->
+                sb.append("--- window ").append(i).append('\n')
+                dumpNode(r, 0, sb)
+            }
+            val f = java.io.File(getExternalFilesDir(null), "failures.txt")
+            if (f.exists() && f.length() > 400_000) f.delete()
+            f.appendText(sb.toString())
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun dumpNode(n: AccessibilityNodeInfo, depth: Int, sb: StringBuilder) {
+        if (depth > 40) return
+        val b = Rect()
+        n.getBoundsInScreen(b)
+        sb.append("  ".repeat(depth))
+            .append(n.className?.toString()?.substringAfterLast('.'))
+            .append(" id=").append(n.viewIdResourceName?.substringAfter(":id/").orEmpty())
+            .append(" t=").append(n.text?.toString().orEmpty())
+            .append(" d=").append(n.contentDescription?.toString().orEmpty())
+            .append(" c=").append(if (n.isClickable) 1 else 0)
+            .append(" l=").append(if (n.isLongClickable) 1 else 0)
+            .append(' ').append(b.toShortString()).append('\n')
+        for (i in 0 until n.childCount) {
+            val c = n.getChild(i) ?: continue
+            dumpNode(c, depth + 1, sb)
+        }
     }
 
     // ---------------------------------------------------------------- reading the screen
@@ -296,17 +358,18 @@ class UnsendService : AccessibilityService() {
     }
 
     /** Union of all descendant bounds + their text/description, so photos, cards etc. work like text. */
-    private fun collect(n: AccessibilityNodeInfo, out: Rect, labels: MutableList<String>) {
+    private fun collect(n: AccessibilityNodeInfo, out: Rect, labels: MutableList<String>, sized: IntArray) {
         for (i in 0 until n.childCount) {
             val c = n.getChild(i) ?: continue
             val b = Rect()
             c.getBoundsInScreen(b)
             if (b.width() > 0 && b.height() > 0) {
+                sized[0]++
                 if (out.isEmpty) out.set(b) else out.union(b)
             }
             c.text?.let { if (it.isNotBlank()) labels.add(it.toString()) }
             c.contentDescription?.let { if (it.isNotBlank()) labels.add(it.toString()) }
-            collect(c, out, labels)
+            collect(c, out, labels, sized)
         }
     }
 
@@ -332,7 +395,8 @@ class UnsendService : AccessibilityService() {
                 node.getBoundsInScreen(rb)
                 val content = Rect()
                 val labels = ArrayList<String>()
-                collect(node, content, labels)
+                val sized = IntArray(1)
+                collect(node, content, labels, sized)
                 if (content.isEmpty) continue
                 val label = labels.joinToString(" ").trim().ifEmpty { "(media)" }
                 // Outgoing = content hugging the right edge, nothing in the avatar gutter on the left,
@@ -343,7 +407,8 @@ class UnsendService : AccessibilityService() {
                     content.left >= lb.left + lb.width() * 18 / 100 &&
                     content.right >= lb.right - 60 &&
                     content.height() >= 60
-                rows.add(Row(label, content, outgoing, "$label|$above"))
+                // "Plain" = a single text node and nothing else, i.e. an ordinary text message.
+                rows.add(Row(label, content, outgoing, "$label|$above", sized[0] == 1 && labels.size == 1))
                 above = label
             }
             return Screen(rows, lb)
